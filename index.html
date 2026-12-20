@@ -56,6 +56,12 @@ h1 i { width: 8px; height: 8px; border-radius: 50%; background: var(--ink); disp
 .hint svg { width: 34px; height: 34px; stroke: var(--ink); }
 .hint b { font-weight: 500; font-size: 16px; }
 .hint span { color: var(--muted); font-size: 13px; }
+/* audio mode: name, big clock, live bars */
+.stage.audio { aspect-ratio: 16 / 8 !important; cursor: pointer; }
+.now { position: absolute; inset: 0; display: grid; grid-template-rows: auto 1fr; padding: 18px 20px 0; pointer-events: none; text-align: left; }
+.now .name { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.now .clock { align-self: center; justify-self: center; font-family: var(--mono); font-size: clamp(34px, 9vw, 54px); font-weight: 500; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; margin-top: -18%; }
+.now canvas { position: absolute; left: 0; right: 0; bottom: 0; width: 100%; height: 42%; display: block; }
 
 /* trim strip */
 .trim { display: flex; gap: 10px; align-items: stretch; height: 64px; }
@@ -64,6 +70,7 @@ h1 i { width: 8px; height: 8px; border-radius: 50%; background: var(--ink); disp
 .play svg { width: 22px; height: 22px; fill: currentColor; }
 .strip { position: relative; flex: 1; min-width: 0; border-radius: 12px; background: var(--soft); touch-action: none; cursor: pointer; }
 .frames { position: absolute; inset: 4px 14px; display: flex; overflow: hidden; border-radius: 4px; }
+.wave { position: absolute; inset: 4px 14px; width: calc(100% - 28px); height: calc(100% - 8px); display: block; }
 .frames canvas { flex: 1; min-width: 0; height: 100%; object-fit: cover; display: block; }
 .shade { position: absolute; top: 4px; bottom: 4px; background: rgba(10,10,12,.72); pointer-events: none; }
 .shade.l { left: 14px; } .shade.r { right: 14px; }
@@ -110,12 +117,18 @@ h1 i { width: 8px; height: 8px; border-radius: 50%; background: var(--ink); disp
     </div>
 
     <div class="stage empty" id="stage">
-      <input type="file" id="file" accept="video/*,.mov,.mkv,.webm,.mp4" aria-label="Choose a video">
+      <input type="file" id="file" accept="video/*,audio/*,.mov,.mkv,.webm,.mp4,.mp3,.m4a,.wav,.aac,.ogg,.flac,.opus" aria-label="Choose a video or audio file">
       <video id="vid" playsinline preload="auto" hidden></video>
+      <audio id="aud" preload="auto"></audio>
       <div class="hint" id="hint">
         <svg viewBox="0 0 24 24" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V4m0 0-4 4m4-4 4 4"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
-        <b>Drop a video</b>
+        <b>Drop a video or audio</b>
         <span>or click to choose</span>
+      </div>
+      <div class="now" id="now" hidden>
+        <div class="name" id="name"></div>
+        <div class="clock" id="clock">0:00.0</div>
+        <canvas id="viz"></canvas>
       </div>
     </div>
 
@@ -124,6 +137,7 @@ h1 i { width: 8px; height: 8px; border-radius: 50%; background: var(--ink); disp
       <button class="play cutbtn" id="cutBtn" aria-label="Cut out a section" title="Cut out a section at the playhead"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M8.6 7.6 20 18M8.6 16.4 20 6"/></svg></button>
       <div class="strip" id="strip">
         <div class="frames" id="frames"></div>
+        <canvas class="wave" id="wave" hidden></canvas>
         <div class="shade l" id="shadeL"></div><div class="shade r" id="shadeR"></div>
         <div class="cuts" id="cuts"></div>
         <div class="sel" id="sel"></div>
@@ -135,7 +149,7 @@ h1 i { width: 8px; height: 8px; border-radius: 50%; background: var(--ink); disp
     <div class="times" id="times" hidden><span id="tIn">0:00.0</span><span><b id="tLen">0.0 s</b></span><span id="tOut">0:00.0</span></div>
 
     <button class="btn" id="go" disabled><i class="fill" id="fill"></i><span id="goLabel">Shrink</span></button>
-    <p class="meta" id="meta">Shrinks any clip to under 10 MB for Discord.</p>
+    <p class="meta" id="meta">Shrinks videos under 10 MB for Discord. Trims audio too.</p>
   </main>
 </div>
 
@@ -145,9 +159,13 @@ const MB = 1e6, LIMIT = 10 * MB, TARGET = LIMIT * 0.94, MIN_LEN = 0.3, PAD = 14;
 const MEDIABUNNY_URL = './mediabunny.min.mjs';
 let MBN = null, src = null, busy = false, out = null, downloads = null, vidUrl = null;
 let tStart = 0, tEnd = 0, thumbJob = 0, cuts = [];
-const vid = $('vid');
+const vidEl = $('vid'), aud = $('aud');
+let vid = vidEl;   // whichever element is playing: the video, or the audio in audio mode
+let peaks = null, actx = null, analyser = null, bins = null, bars = new Float32Array(56);
 
 const fmt = b => (b / MB).toFixed(1) + ' MB';
+const fmtB = b => b >= MB ? fmt(b) : Math.round(b / 1000) + ' KB';
+const esc = s => s.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const fmtT = s => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`;
 const even = n => Math.max(2, Math.round(n / 2) * 2);
 const meta = (html, err) => { $('meta').innerHTML = html; $('meta').classList.toggle('err', !!err); };
@@ -178,8 +196,8 @@ function cutProcess(sample) {
 
 function reset() {
   out = null; progress(0);
-  $('go').className = 'btn'; label('Shrink');
-  $('go').disabled = !src || !MBN;
+  $('go').className = 'btn'; label(src?.audio ? 'Trim' : 'Shrink');
+  $('go').disabled = !src || (!MBN && !src.mp3);
 }
 
 // ---- plan: resolution, fps and bitrate picked automatically ----
@@ -202,37 +220,271 @@ function describe() {
   if (!src) return;
   const est = src.size * len() / src.duration;
   if (len() < MIN_LEN) { meta('Nothing left to keep — make a cut smaller.', true); $('go').disabled = true; return; }
-  if (!busy && !out) $('go').disabled = !MBN;
+  if (!busy && !out) $('go').disabled = !MBN && !src.mp3;
+  if (src.audio) { meta(`<b>${fmtT(len())}</b> of ${fmtT(src.duration)} · about ${fmtB(est)}${src.mp3 ? ' · no quality lost' : ''}`); return; }
   meta(est <= TARGET ? `<b>${len().toFixed(1)} s</b> · already about ${fmt(est)} — shrinking makes it smaller still`
                      : `<b>${len().toFixed(1)} s</b> · ${fmt(est)} → under <b>10 MB</b>`);
 }
 
+
+// ================= audio mode =================
+const trimmedStart = () => tStart > 0.03;
+const trimmedEnd = () => tEnd < src.duration - 0.03;
+// MP3: cut the frames directly — no decoding, no re-encoding, no quality loss
+const BR1 = [0,32,40,48,56,64,80,96,112,128,160,192,224,256,320];
+const BR2 = [0,8,16,24,32,40,48,56,64,80,96,112,128,144,160];
+const SRS = { 3: [44100,48000,32000], 2: [22050,24000,16000], 0: [11025,12000,8000] };
+function frameAt(b, i) {
+  if (i + 4 > b.length || b[i] !== 0xFF || (b[i+1] & 0xE0) !== 0xE0) return null;
+  const ver = (b[i+1] >> 3) & 3, layer = (b[i+1] >> 1) & 3;
+  if (ver === 1 || layer !== 1) return null;                 // Layer III only
+  const bri = b[i+2] >> 4, sri = (b[i+2] >> 2) & 3, pad = (b[i+2] >> 1) & 1;
+  if (bri === 0 || bri === 15 || sri === 3) return null;
+  const sr = SRS[ver][sri], br = (ver === 3 ? BR1 : BR2)[bri] * 1000, spf = ver === 3 ? 1152 : 576;
+  return { ver, sr, spf, size: Math.floor(spf / 8 * br / sr) + pad, mono: (b[i+3] >> 6) === 3 };
+}
+function parseMp3(b) {
+  let start = 0;
+  while (b[start] === 0x49 && b[start+1] === 0x44 && b[start+2] === 0x33) {   // "ID3" (possibly several)
+    const sz = (b[start+6] & 127) << 21 | (b[start+7] & 127) << 14 | (b[start+8] & 127) << 7 | (b[start+9] & 127);
+    start += 10 + sz + ((b[start+5] & 0x10) ? 10 : 0);
+  }
+  const id3v2 = b.subarray(0, start);
+  // trailing tags
+  let end = b.length, id3v1 = null;
+  if (end >= 128 && b[end-128] === 0x54 && b[end-127] === 0x41 && b[end-126] === 0x47) { id3v1 = b.subarray(end - 128); end -= 128; }
+  // find first frame confirmed by the one after it
+  const ok = (i, f) => { const n = frameAt(b, i + f.size); return i + f.size === end || (n && n.sr === f.sr && n.ver === f.ver); };
+  let i = start, first = null;
+  for (; i < Math.min(end, start + (1 << 20)); i++) { const f = frameAt(b, i); if (f && ok(i, f)) { first = f; break; } }
+  if (!first) throw new Error('That doesn’t look like an MP3.');
+  const frames = [];  // [offset, size]
+  let info = null;
+  const side = first.ver === 3 ? (first.mono ? 17 : 32) : (first.mono ? 9 : 17);
+  const tag = String.fromCharCode(...b.subarray(i + 4 + side, i + 8 + side));
+  if (tag === 'Xing' || tag === 'Info') { info = { off: i, size: first.size, x: i + 4 + side }; i += first.size; }
+  else if (String.fromCharCode(...b.subarray(i + 36, i + 40)) === 'VBRI') i += first.size;  // drop; players fall back to scanning
+  while (i < end) {
+    const f = frameAt(b, i);
+    if (f && f.sr === first.sr && f.ver === first.ver && i + f.size <= end) { frames.push(i, f.size); i += f.size; continue; }
+    // lost sync (junk / APE / Lyrics tags): look ahead for a confirmed frame
+    let j = i + 1, found = false;
+    for (; j < end - 4; j++) { const g = frameAt(b, j); if (g && g.sr === first.sr && ok(j, g)) { found = true; break; } }
+    if (!found) break;
+    i = j;
+  }
+  const n = frames.length / 2;
+  if (!n) throw new Error('No audio frames found in that MP3.');
+  return { bytes: b, id3v2, id3v1, info, frames, n, sr: first.sr, spf: first.spf, fdur: first.spf / first.sr, duration: n * first.spf / first.sr };
+}
+
+// CRC-16/ARC, as used by the LAME tag
+const CRC = new Uint16Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xA001 : c >>> 1; return c; });
+const crc16 = (a, s, e) => { let c = 0; for (let k = s; k < e; k++) c = CRC[(c ^ a[k]) & 255] ^ (c >>> 8); return c; };
+
+function buildInfo(m, keep, sizes, total) {
+  const fr = m.bytes.slice(m.info.off, m.info.off + m.info.size), x = m.info.x - m.info.off;
+  const dv = new DataView(fr.buffer);
+  const flags = dv.getUint32(x + 4);
+  let p = x + 8;
+  if (flags & 1) { dv.setUint32(p, keep.length); p += 4; }
+  if (flags & 2) { dv.setUint32(p, total); p += 4; }
+  if (flags & 4) {   // seek table: byte position at each percent of the duration
+    for (let k = 0; k < 100; k++) fr[p + k] = Math.min(255, Math.floor(sizes[Math.floor(k / 100 * keep.length)] / total * 256));
+    p += 100;
+  }
+  if (flags & 8) p += 4;
+  const L = x + 120;   // LAME extension
+  if (fr.length >= L + 36 && fr[L] === 0x4C && fr[L+1] === 0x41 && fr[L+2] === 0x4D && fr[L+3] === 0x45) {
+    const crcOk = crc16(fr, 0, 190) === dv.getUint16(190);
+    let d = (fr[L+21] << 4) | (fr[L+22] >> 4), pd = ((fr[L+22] & 15) << 8) | fr[L+23];
+    if (trimmedStart() || liveCuts().length) d = 0;     // encoder delay no longer at the start
+    if (trimmedEnd()) pd = 0;
+    fr[L+21] = d >> 4; fr[L+22] = ((d & 15) << 4) | (pd >> 8); fr[L+23] = pd & 255;
+    dv.setUint32(L + 28, total);
+    if (crcOk) dv.setUint16(190, crc16(fr, 0, 190));
+  }
+  return fr;
+}
+
+function snipMp3() {
+  const m = src.mp3, cs = liveCuts(), keep = [];
+  for (let k = 0; k < m.n; k++) {
+    const t = (k + 0.5) * m.fdur;
+    if (t < tStart || t >= tEnd || cs.some(c => t >= c.a && t < c.b)) continue;
+    keep.push(k);
+  }
+  const parts = [], sizes = [];
+  let total = m.info ? m.info.size : 0;
+  for (const k of keep) { sizes.push(total); total += m.frames[k * 2 + 1]; }
+  if (m.id3v2.length) parts.push(m.id3v2);
+  if (m.info) parts.push(buildInfo(m, keep, sizes, total));
+  // join runs of neighbouring frames into one slice
+  for (let r = 0; r < keep.length;) {
+    let s = r; while (s + 1 < keep.length && keep[s + 1] === keep[s] + 1) s++;
+    const a = m.frames[keep[r] * 2], z = m.frames[keep[s] * 2] + m.frames[keep[s] * 2 + 1];
+    parts.push(m.bytes.subarray(a, z)); r = s + 1;
+  }
+  if (m.id3v1) parts.push(m.id3v1);
+  return { blob: new Blob(parts, { type: 'audio/mpeg' }), dur: keep.length * m.fdur };
+}
+
+
+// other audio (m4a, wav, ogg…): re-encode just the kept part
+async function encodeAudio() {
+  const M = MBN, rate = Math.min(src.rate || 48000, 48000);
+  let fmt = 'm4a', codec = 'aac';
+  if (!(await M.canEncodeAudio('aac', { numberOfChannels: Math.min(2, src.channels || 2), sampleRate: rate }))) { fmt = 'ogg'; codec = 'opus'; }
+  const target = new M.BufferTarget();
+  const conv = await M.Conversion.init({
+    input: new M.Input({ source: new M.BlobSource(src.file), formats: M.ALL_FORMATS }),
+    output: new M.Output({ format: fmt === 'm4a' ? new M.Mp4OutputFormat({ fastStart: 'in-memory' }) : new M.OggOutputFormat(), target }),
+    tracks: 'primary', showWarnings: false, video: { discard: true },
+    trim: (trimmedStart() || trimmedEnd()) ? { start: tStart, end: tEnd } : undefined,
+    audio: { codec, quality: new M.Quality({ bitrate: 192000 }), forceTranscode: true, ...(liveCuts().length ? { process: cutProcess } : {}) },
+  });
+  if (!conv.isValid) throw new Error('This audio can’t be converted here.');
+  conv.onProgress = progress;
+  await conv.execute();
+  return { blob: new Blob([target.buffer], { type: fmt === 'm4a' ? 'audio/mp4' : 'audio/ogg' }), ext: fmt, dur: len() };
+}
+
+async function trimAudio() {
+  busy = true; vid.pause();
+  const g = $('go'); g.classList.add('busy'); g.disabled = true; label('Trimming…');
+  $('trim').classList.add('locked');
+  try {
+    const r = src.mp3 ? (() => { const x = snipMp3(); return { ...x, ext: 'mp3' }; })() : await encodeAudio();
+    out = { blob: r.blob, name: src.file.name.replace(/\.[^.]+$/, '') + '_trim.' + r.ext };
+    progress(0);
+    g.className = 'btn done'; g.disabled = false; label('Download');
+    meta(`<b>${fmtT(r.dur)}</b> · <b>${fmtB(r.blob.size)}</b>` + (src.mp3 ? ' · same quality as the original' : ''));
+  } catch (e) { reset(); meta(e.message || String(e), true); }
+  finally { busy = false; $('trim').classList.remove('locked'); }
+}
+
+// waveform overview, decoded at a low sample rate just for drawing
+async function buildPeaks(file) {
+  const mine = src;
+  try {
+    const ab = await new OfflineAudioContext(1, 1, 8000).decodeAudioData(await file.arrayBuffer());
+    if (mine !== src) return;
+    const d = ab.getChannelData(0), N = 1600, step = d.length / N, p = new Float32Array(N);
+    for (let k = 0; k < N; k++) {
+      let mx = 0; const e = Math.min(d.length, Math.floor((k + 1) * step));
+      for (let j = Math.floor(k * step); j < e; j++) { const v = Math.abs(d[j]); if (v > mx) mx = v; }
+      p[k] = mx;
+    }
+    let top = 0; for (const v of p) top = Math.max(top, v);
+    peaks = p.map(v => Math.pow(v / (top || 1), 0.8));
+    drawWave();
+  } catch {}
+}
+function drawWave() {
+  const c = $('wave'), r = c.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+  c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr);
+  const g = c.getContext('2d'), W = c.width, H = c.height;
+  g.clearRect(0, 0, W, H);
+  const bw = Math.max(2, Math.round(2 * dpr)), gap = Math.max(1, Math.round(dpr)), n = Math.floor(W / (bw + gap));
+  g.fillStyle = '#c9cad2';
+  for (let k = 0; k < n; k++) {
+    let v = 0.04;
+    if (peaks) { const a = Math.floor(k / n * peaks.length), z = Math.max(a + 1, Math.floor((k + 1) / n * peaks.length)); for (let j = a; j < z; j++) v = Math.max(v, peaks[j]); }
+    const h = Math.max(bw, v * H * 0.86);
+    g.beginPath(); g.roundRect(k * (bw + gap), (H - h) / 2, bw, h, bw / 2); g.fill();
+  }
+}
+
+function ensureAnalyser() {
+  if (actx) { actx.resume?.(); return; }
+  try {
+    actx = new AudioContext();
+    analyser = actx.createAnalyser(); analyser.fftSize = 512; analyser.smoothingTimeConstant = 0.78;
+    actx.createMediaElementSource(aud).connect(analyser); analyser.connect(actx.destination);
+    bins = new Uint8Array(analyser.frequencyBinCount);
+  } catch { analyser = null; }
+}
+// live bars in the stage
+let vizOn = false;
+function drawViz() {
+  if (vizOn) return; vizOn = true;
+  const c = $('viz'), g = c.getContext('2d');
+  const frame = () => {
+    if (!src?.audio) { vizOn = false; return; }
+    const r = c.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+    if (c.width !== Math.round(r.width * dpr)) { c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr); }
+    const W = c.width, H = c.height, n = bars.length, playing = !aud.paused && analyser;
+    if (playing) analyser.getByteFrequencyData(bins);
+    let still = true;
+    for (let k = 0; k < n; k++) {
+      // log-ish spread across the low ~70% of bins
+      const a = Math.floor(Math.pow(k / n, 1.7) * bins?.length * 0.7 || 0), z = Math.max(a + 1, Math.floor(Math.pow((k + 1) / n, 1.7) * (bins?.length || 0) * 0.7));
+      let v = 0;
+      if (playing) { for (let j = a; j < z; j++) v = Math.max(v, bins[j]); v = v / 255; }
+      bars[k] += (v - bars[k]) * (v > bars[k] ? 0.5 : 0.12);
+      if (bars[k] > 0.003) still = false;
+    }
+    g.clearRect(0, 0, W, H);
+    const gap = Math.round(4 * dpr), bw = (W - gap * (n + 1)) / n;
+    for (let k = 0; k < n; k++) {
+      const h = Math.max(3 * dpr, bars[k] * H * 0.92);
+      g.fillStyle = `rgba(255,201,51,${0.22 + bars[k] * 0.78})`;
+      g.beginPath(); g.roundRect(gap + k * (bw + gap), H - h, bw, h + 8 * dpr, [Math.min(bw / 2, 4 * dpr), Math.min(bw / 2, 4 * dpr), 0, 0]); g.fill();
+    }
+    if (aud.paused && still) { vizOn = false; aud.addEventListener('play', drawViz, { once: true }); return; }
+    requestAnimationFrame(frame);
+  };
+  frame();
+}
+
 // ---- loading ----
+const isAudioName = f => /^audio\//.test(f.type) || /\.(mp3|m4a|wav|aac|ogg|oga|flac|opus)$/i.test(f.name);
+const isMp3 = f => /\.mp3$/i.test(f.name) || f.type === 'audio/mpeg' || f.type === 'audio/mp3';
+
 async function loadFile(file) {
   if (!file || busy) return;
-  if (!MBN) { meta('Still loading, try again in a second.', true); return; }
   meta('Reading…');
+  let next;
   try {
-    const input = new MBN.Input({ source: new MBN.BlobSource(file), formats: MBN.ALL_FORMATS });
-    const vt = await input.getPrimaryVideoTrack();
-    if (!vt) throw new Error('That file has no video in it.');
-    if (!(await vt.canDecode())) throw new Error('This browser can’t read that video. Try Chrome.');
-    const at = await input.getPrimaryAudioTrack();
-    const duration = await input.computeDuration();
-    let fps = 30; try { fps = (await vt.computePacketStats(120)).averagePacketRate || 30; } catch {}
-    src = { file, duration, w: vt.displayWidth, h: vt.displayHeight, fps, hasAudio: !!at, size: file.size, track: vt };
+    if (isMp3(file)) {
+      const mp3 = parseMp3(new Uint8Array(await file.arrayBuffer()));
+      next = { file, audio: true, mp3, duration: mp3.duration, size: file.size };
+    } else {
+      if (!MBN) throw new Error('Still loading, try again in a second.');
+      const input = new MBN.Input({ source: new MBN.BlobSource(file), formats: MBN.ALL_FORMATS });
+      const vt = isAudioName(file) ? null : await input.getPrimaryVideoTrack();
+      const at = await input.getPrimaryAudioTrack();
+      const duration = await input.computeDuration();
+      if (vt) {
+        if (!(await vt.canDecode())) throw new Error('This browser can’t read that video. Try Chrome.');
+        let fps = 30; try { fps = (await vt.computePacketStats(120)).averagePacketRate || 30; } catch {}
+        next = { file, duration, w: vt.displayWidth, h: vt.displayHeight, fps, hasAudio: !!at, size: file.size, track: vt };
+      } else {
+        if (!at) throw new Error('That file has no video or audio in it.');
+        if (!(await at.canDecode())) throw new Error('This browser can’t read that audio. Try Chrome.');
+        next = { file, audio: true, duration, size: file.size, rate: at.sampleRate, channels: at.numberOfChannels };
+      }
+    }
   } catch (e) { meta(e.message || String(e), true); return; }
 
-  tStart = 0; tEnd = src.duration; cuts = [];
+  vid.pause();
+  src = next; tStart = 0; tEnd = src.duration; cuts = []; peaks = null;
   if (vidUrl) URL.revokeObjectURL(vidUrl);
   vidUrl = URL.createObjectURL(file);
-  vid.src = vidUrl; vid.hidden = false; vid.currentTime = 0;
-  $('stage').classList.remove('empty'); $('stage').classList.add('loaded');
-  $('stage').style.aspectRatio = src.w >= src.h ? `${src.w} / ${src.h}` : '';
+  vidEl.removeAttribute('src'); aud.removeAttribute('src');
+  vid = src.audio ? aud : vidEl;
+  vid.src = vidUrl; vid.currentTime = 0;
+  const st = $('stage');
+  st.classList.remove('empty'); st.classList.add('loaded'); st.classList.toggle('audio', !!src.audio);
+  st.style.aspectRatio = !src.audio && src.w >= src.h ? `${src.w} / ${src.h}` : '';
+  vidEl.hidden = !!src.audio; $('now').hidden = !src.audio;
+  $('frames').hidden = !!src.audio; $('wave').hidden = !src.audio;
   $('hint').hidden = true; $('trim').hidden = false; $('times').hidden = false; $('replace').hidden = false;
+  if (src.audio) $('name').textContent = file.name;
   document.title = file.name + ' · Shrink';
   layoutTrim(); reset(); describe();
-  requestAnimationFrame(buildThumbs);
+  if (src.audio) { drawWave(); drawViz(); buildPeaks(file); }
+  else requestAnimationFrame(buildThumbs);
 }
 
 async function buildThumbs() {
@@ -280,6 +532,7 @@ function drawHead() {
   if (!src) return;
   const f = Math.min(1, Math.max(0, vid.currentTime / src.duration));
   $('head').style.left = `calc(${PAD}px + (100% - ${PAD * 2}px) * ${f})`;
+  if (src.audio) $('clock').textContent = fmtT(vid.currentTime);
 }
 function timeAt(clientX) {
   const r = $('strip').getBoundingClientRect();
@@ -349,14 +602,19 @@ function move(e) {
 function togglePlay() {
   if (!src) return;
   if (vid.paused) {
+    if (src.audio) ensureAnalyser();
     if (vid.currentTime < tStart || vid.currentTime >= tEnd - 0.05) vid.currentTime = tStart;
     const c = cutAt(vid.currentTime); if (c) vid.currentTime = c.b >= tEnd ? tStart : c.b;
     vid.play().catch(() => {});
   } else vid.pause();
 }
 const PLAY = '<path d="M7 4.5v15l13-7.5z"/>', PAUSE = '<path d="M6 4h4.5v16H6zM13.5 4H18v16h-4.5z"/>';
-vid.addEventListener('play', () => { $('playIcon').innerHTML = PAUSE; $('play').setAttribute('aria-label', 'Pause'); tick(); });
-vid.addEventListener('pause', () => { $('playIcon').innerHTML = PLAY; $('play').setAttribute('aria-label', 'Play'); });
+[vidEl, aud].forEach(m => {
+  m.addEventListener('play', () => { $('playIcon').innerHTML = PAUSE; $('play').setAttribute('aria-label', 'Pause'); tick(); });
+  m.addEventListener('pause', () => { $('playIcon').innerHTML = PLAY; $('play').setAttribute('aria-label', 'Play'); });
+  m.addEventListener('seeked', drawHead);
+  m.addEventListener('ended', () => { if (src && m === vid) { vid.currentTime = tStart; vid.play().catch(() => {}); } });
+});
 function tick() {
   if (vid.paused) return;
   if (vid.currentTime >= tEnd) vid.currentTime = tStart;
@@ -364,9 +622,9 @@ function tick() {
   if (c) vid.currentTime = c.b >= tEnd ? tStart : c.b;
   drawHead(); requestAnimationFrame(tick);
 }
-vid.addEventListener('seeked', drawHead);
 $('play').addEventListener('click', togglePlay);
-vid.addEventListener('click', togglePlay);
+vidEl.addEventListener('click', togglePlay);
+$('stage').addEventListener('click', () => { if (src?.audio) togglePlay(); });
 document.addEventListener('keydown', e => {
   if (e.code === 'Space' && src && !e.target.closest('button, input')) { e.preventDefault(); togglePlay(); }
 });
@@ -438,7 +696,7 @@ async function save() {
   meta('Saved <b>' + out.name.replace(/</g, '&lt;') + '</b> to Downloads');
 }
 
-$('go').addEventListener('click', () => { if (busy || !src || len() < MIN_LEN) return; out ? save() : shrink(); });
+$('go').addEventListener('click', () => { if (busy || !src || len() < MIN_LEN) return; out ? save() : src.audio ? trimAudio() : shrink(); });
 
 // ---- file in ----
 $('file').addEventListener('change', e => { loadFile(e.target.files[0]); e.target.value = ''; });
@@ -447,11 +705,11 @@ const stage = $('stage');
 ['dragenter', 'dragover'].forEach(t => window.addEventListener(t, e => { e.preventDefault(); stage.classList.add('over'); }));
 ['dragleave', 'drop'].forEach(t => window.addEventListener(t, () => stage.classList.remove('over')));
 window.addEventListener('drop', e => { e.preventDefault(); loadFile(e.dataTransfer.files[0]); });
-window.addEventListener('resize', () => { if (src) { layoutTrim(); clearTimeout(window._rt); window._rt = setTimeout(buildThumbs, 200); } });
+window.addEventListener('resize', () => { if (src) { layoutTrim(); if (src.audio) drawWave(); else { clearTimeout(window._rt); window._rt = setTimeout(buildThumbs, 200); } } });
 // "Open with Shrink" from Finder when installed as an app
-if ('launchQueue' in window) launchQueue.setConsumer(async p => { if (p.files?.length) { const f = await p.files[0].getFile(); const wait = () => MBN ? loadFile(f) : setTimeout(wait, 100); wait(); } });
+if ('launchQueue' in window) launchQueue.setConsumer(async p => { if (p.files?.length) { const f = await p.files[0].getFile(); const wait = () => MBN || isMp3(f) ? loadFile(f) : setTimeout(wait, 100); wait(); } });
 
-if (!('VideoEncoder' in window)) meta('This browser can’t encode video. Open Shrink in Chrome.', true);
+if (!('VideoEncoder' in window)) meta('This browser can’t encode video. Open Shrink in Chrome. MP3s still work.', true);
 else import(MEDIABUNNY_URL)
   .then(m => { MBN = m; reset(); })
   .catch(() => meta('Couldn’t load the encoder. Check your connection and reload.', true));
